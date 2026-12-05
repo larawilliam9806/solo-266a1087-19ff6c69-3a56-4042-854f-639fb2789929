@@ -1,0 +1,108 @@
+# CI HTTP/2 换版补送联调环境
+#
+# 三个服务：
+#   gateway-old  旧版网关（h2 :8443 上报口 + FastAPI :8444 入账/故障管理）
+#                可被编排为“扣回执 + GOAWAY + 断开”或“直接断开”
+#   gateway-new  新版网关（同镜像，正常收件）
+#   relay-api    FastAPI + h2 联调 API（:8080），执行首连接批量上报与预算补送
+#
+# 宿主机端口映射（避免与本机其他服务冲突）：
+#   relay API        http://localhost:18080
+#   old  h2/管理      localhost:18443 (h2c) / http://localhost:18444 (admin)
+#   new  h2/管理      localhost:18446 (h2c) / http://localhost:18445 (admin)
+
+name: ci-http2-relay
+
+services:
+  gateway-old:
+    build:
+      context: ./gateway
+    image: ci-h2-gateway:1.0.0
+    container_name: ci-h2-gateway-old
+    environment:
+      GATEWAY_GENERATION: old
+      H2_HOST: 0.0.0.0
+      H2_PORT: "8443"
+      ADMIN_HOST: 0.0.0.0
+      ADMIN_PORT: "8444"
+      LEDGER_DB: /data/ledger-old.db
+    ports:
+      - "18443:8443"   # 旧网关 HTTP/2 h2c 上报口
+      - "18444:8444"   # 旧网关入账查询 / 故障注入 API
+    volumes:
+      - ledger-old:/data
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8444/healthz', timeout=3).status == 200 else 1)"
+      interval: 3s
+      timeout: 4s
+      retries: 20
+      start_period: 5s
+    restart: unless-stopped
+
+  gateway-new:
+    build:
+      context: ./gateway
+    image: ci-h2-gateway:1.0.0
+    container_name: ci-h2-gateway-new
+    environment:
+      GATEWAY_GENERATION: new
+      H2_HOST: 0.0.0.0
+      H2_PORT: "8443"
+      ADMIN_HOST: 0.0.0.0
+      ADMIN_PORT: "8444"
+      LEDGER_DB: /data/ledger-new.db
+    ports:
+      - "18446:8443"   # 新网关 HTTP/2 h2c 上报口（补送目标）
+      - "18445:8444"   # 新网关入账查询 API
+    volumes:
+      - ledger-new:/data
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8444/healthz', timeout=3).status == 200 else 1)"
+      interval: 3s
+      timeout: 4s
+      retries: 20
+      start_period: 5s
+    restart: unless-stopped
+
+  relay-api:
+    build:
+      context: ./relay
+    image: ci-h2-relay-api:1.0.0
+    container_name: ci-h2-relay-api
+    environment:
+      RELAY_HOST: 0.0.0.0
+      RELAY_PORT: "8080"
+      OLD_H2_URL: http://gateway-old:8443
+      NEW_H2_URL: http://gateway-new:8443
+      OLD_ADMIN_URL: http://gateway-old:8444
+      NEW_ADMIN_URL: http://gateway-new:8444
+    ports:
+      - "18080:8080"
+    depends_on:
+      gateway-old:
+        condition: service_healthy
+      gateway-new:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3).status == 200 else 1)"
+      interval: 3s
+      timeout: 4s
+      retries: 20
+      start_period: 5s
+    restart: unless-stopped
+
+volumes:
+  ledger-old:
+  ledger-new:
