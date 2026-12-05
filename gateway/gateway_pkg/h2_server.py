@@ -239,7 +239,7 @@ class H2IngestServer:
             mode,
         )
 
-        if mode == "normal":
+        if mode == "normal" or mode == "disconnect_after_receipts":
             receipt = {
                 "ok": True,
                 "accepted": True,
@@ -252,6 +252,24 @@ class H2IngestServer:
             }
             self._send_json(conn, sock, stream_id, 200, receipt)
             self.ledger.mark_receipt_sent(entry["id"])
+            if mode == "disconnect_after_receipts":
+                drop_after = fault.get("drop_after_stream_id")
+                if drop_after is not None and stream_id >= int(drop_after):
+                    # 回执已发出后硬断开（无 GOAWAY）：客户端应保留到手回执，
+                    # 其余流标记待核对且本批不重发。
+                    try:
+                        sock.setsockopt(
+                            socket.SOL_SOCKET,
+                            socket.SO_LINGER,
+                            struct.pack("ii", 1, 0),
+                        )
+                    except OSError:
+                        pass
+                    log.info(
+                        "hard disconnect after receipt on stream %s (no GOAWAY)",
+                        stream_id,
+                    )
+                    return "close-hard"
             return None
 
         if mode == "hold_goaway":

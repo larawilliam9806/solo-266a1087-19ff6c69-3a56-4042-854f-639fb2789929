@@ -21,7 +21,9 @@ from .ledger import Ledger
 
 
 class ArmRequest(BaseModel):
-    mode: Literal["normal", "hold_goaway", "disconnect"] = "normal"
+    mode: Literal[
+        "normal", "hold_goaway", "disconnect", "disconnect_after_receipts"
+    ] = "normal"
     goaway_last_stream_id: Optional[int] = Field(default=None, ge=0)
     drop_after_stream_id: Optional[int] = Field(default=None, ge=0)
 

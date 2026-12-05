@@ -343,6 +343,154 @@ def main() -> int:
     check("G new stats 200 且有入账", st == 200 and new_stats.get("total_entries", 0) > 0,
           str(new_stats)[:300])
 
+    # ------------------------------------------------------------------ #
+    # H. CI 连续批次接口 /api/v1/ci/batch
+    #    H1 连续复用：同连接编号、第二批不探活、流号接续
+    #    H2 ttl=0：每批复用前重新探活
+    #    H3 发送前连不上：整批 not_sent
+    #    H4 发送后断线：保留到手回执、其余待核对、不重发，之后自动换新连接
+    # ------------------------------------------------------------------ #
+    print("[H] CI 连续批次：连接复用 / PING 探活 / 发送前后断连")
+    ci = f"{args.api_base}/api/v1/ci/batch"
+
+    # H1 连续两批复用（不假设池为空：连接编号取首批实际值，后续做相对断言）
+    b_h1a = f"selftest-H1a-{uuid.uuid4().hex[:8]}"
+    st, h1a = http("POST", ci, {
+        "batch_id": b_h1a, "probe_timeout_seconds": 3.0,
+        "ping_ack_ttl_seconds": 30.0,
+        "items": [{"item_id": "h1-a", "body": "A" * 100},
+                  {"item_id": "h1-b", "body": "B" * 100}],
+    })
+    check("H1a HTTP 200 且整批 sent", st == 200 and h1a["batch_status"] == "sent",
+          f"status={st} body={json.dumps(h1a, ensure_ascii=False)[:300]}")
+    if st == 200:
+        conn_no_a = h1a["connection"]["connection_no"]
+        first_stream = h1a["items"][0]["stream_id"]
+        # 冷池时首批必须探活；暖池（如本脚本重复运行）且 ACK 仍有效时可直接复用。
+        if not h1a["connection"]["reused"]:
+            check("H1a 冷池首批等待探活且 PING ACK 匹配",
+                  h1a["probe"]["waited_for_probe"] is True
+                  and h1a["probe"]["ping_ack_matched"] is True,
+                  json.dumps(h1a["probe"], ensure_ascii=False))
+        else:
+            check("H1a 暖池首批凭有效 ACK 直接复用（不探活）",
+                  h1a["probe"]["waited_for_probe"] is False,
+                  json.dumps(h1a["probe"], ensure_ascii=False))
+        check("H1a 两项流号连续奇数且均 sent/200",
+              [i["stream_id"] for i in h1a["items"]] == [first_stream, first_stream + 2]
+              and first_stream % 2 == 1
+              and all(i["status"] == "sent" and i["receipt_http_status"] == 200
+                      for i in h1a["items"]),
+              json.dumps(h1a["items"], ensure_ascii=False))
+
+        b_h1b = f"selftest-H1b-{uuid.uuid4().hex[:8]}"
+        st, h1b = http("POST", ci, {
+            "batch_id": b_h1b, "probe_timeout_seconds": 3.0,
+            "ping_ack_ttl_seconds": 30.0,
+            "items": [{"item_id": "h1-c", "body": "C" * 100},
+                      {"item_id": "h1-d", "body": "D" * 100},
+                      {"item_id": "h1-e", "body": "E" * 100}],
+        })
+        expected_b = [first_stream + 4, first_stream + 6, first_stream + 8]
+        check("H1b 复用同一连接且 ACK 有效期内不再探活",
+              st == 200 and h1b["connection"]["connection_no"] == conn_no_a
+              and h1b["connection"]["reused"] is True
+              and h1b["probe"]["waited_for_probe"] is False,
+              json.dumps(h1b.get("connection"), ensure_ascii=False))
+        check("H1b 流号在同连接内接续（跨批次不重置）",
+              [i["stream_id"] for i in h1b["items"]] == expected_b
+              and h1b["status_counts"] == {"sent": 3, "not_sent": 0,
+                                            "pending_verification": 0},
+              json.dumps(h1b["items"], ensure_ascii=False))
+        # 新网关账本：两批 5 笔全部回执
+        rows = ledger(args.new_admin, b_h1a) + ledger(args.new_admin, b_h1b)
+        check("H1 新网关入账 5 笔且回执全发",
+              len(rows) == 5 and all(e["receipt_sent"] == 1 for e in rows),
+              f"rows={len(rows)}")
+    else:
+        conn_no_a = None
+
+    # H2 ttl=0 每次重新探活
+    st, h2a = http("POST", ci, {
+        "batch_id": f"selftest-H2a-{uuid.uuid4().hex[:8]}",
+        "probe_timeout_seconds": 3.0, "ping_ack_ttl_seconds": 0,
+        "items": [{"item_id": "h2-a", "body": "a"}]})
+    st, h2b = http("POST", ci, {
+        "batch_id": f"selftest-H2b-{uuid.uuid4().hex[:8]}",
+        "probe_timeout_seconds": 3.0, "ping_ack_ttl_seconds": 0,
+        "items": [{"item_id": "h2-b", "body": "b"}]})
+    check("H2 ttl=0 两批都等待探活但仍复用同连接",
+          h2a["probe"]["waited_for_probe"] is True
+          and h2b["probe"]["waited_for_probe"] is True
+          and h2b["connection"]["reused"] is True
+          and h2a["connection"]["connection_no"] == h2b["connection"]["connection_no"],
+          json.dumps([h2a["probe"], h2b["probe"]], ensure_ascii=False))
+
+    # H3 发送前连不上 => not_sent
+    st, h3 = http("POST", ci, {
+        "batch_id": f"selftest-H3-{uuid.uuid4().hex[:8]}",
+        "target_h2_url": "http://127.0.0.1:9",
+        "probe_timeout_seconds": 1.0,
+        "items": [{"item_id": "h3-x", "body": "x"},
+                  {"item_id": "h3-y", "body": "y"}]})
+    check("H3 不可达目标整批 not_sent 且无流号",
+          st == 200 and h3["batch_status"] == "not_sent"
+          and all(i["status"] == "not_sent" and i["stream_id"] is None
+                  for i in h3["items"])
+          and h3["status_counts"]["not_sent"] == 2,
+          json.dumps(h3, ensure_ascii=False)[:400])
+
+    # H4 发送开始后断线
+    st, armed = http("POST", f"{args.new_admin}/admin/fault/arm",
+                     {"mode": "disconnect_after_receipts",
+                      "drop_after_stream_id": 1})
+    check("H4 武装新网关 disconnect_after_receipts", st == 200, str(armed))
+    b_h4 = f"selftest-H4-{uuid.uuid4().hex[:8]}"
+    st, h4 = http("POST", ci, {
+        "batch_id": b_h4, "probe_timeout_seconds": 2.0,
+        "items": [{"item_id": "h4-0", "body": "0" * 128},
+                  {"item_id": "h4-1", "body": "1" * 128},
+                  {"item_id": "h4-2", "body": "2" * 128}]})
+    check("H4 批次 interrupted：首项回执保留、其余待核对、本批不重发",
+          st == 200 and h4["batch_status"] == "interrupted"
+          and h4["connection"]["healthy_after_batch"] is False,
+          json.dumps(h4.get("connection"), ensure_ascii=False))
+    if st == 200:
+        m4 = item_map(h4)
+        cut_stream = m4["h4-0"]["stream_id"]
+        check("H4 h4-0 sent(200 回执保留) / h4-1,h4-2 pending_verification",
+              m4["h4-0"]["status"] == "sent"
+              and isinstance(cut_stream, int) and cut_stream % 2 == 1
+              and m4["h4-0"]["receipt_http_status"] == 200
+              and m4["h4-1"]["status"] == "pending_verification"
+              and m4["h4-2"]["status"] == "pending_verification"
+              and h4["status_counts"] == {"sent": 1, "not_sent": 0,
+                                           "pending_verification": 2},
+              json.dumps(h4["items"], ensure_ascii=False))
+        rows = ledger(args.new_admin, b_h4)
+        check("H4 新网关恰入账 1 笔且回执已发（到手回执与账本一致）",
+              len(rows) == 1 and rows[0]["item_id"] == "h4-0"
+              and rows[0]["receipt_sent"] == 1
+              and rows[0]["stream_id"] == cut_stream,
+              json.dumps([(e["item_id"], e["stream_id"], e["receipt_sent"])
+                          for e in rows]))
+    st, _ = http("POST", f"{args.new_admin}/admin/fault/reset")
+    st, h4b = http("POST", ci, {
+        "batch_id": f"selftest-H4b-{uuid.uuid4().hex[:8]}",
+        "items": [{"item_id": "h4-ok", "body": "ok" * 32}]})
+    check("H4b 故障复位后自动换新连接且整批 sent（流号从 1 重新开始）",
+          st == 200 and h4b["batch_status"] == "sent"
+          and h4b["connection"]["connection_no"] != h4["connection"]["connection_no"]
+          and h4b["items"][0]["stream_id"] == 1
+          and h4b["items"][0]["status"] == "sent",
+          json.dumps(h4b.get("connection"), ensure_ascii=False))
+
+    # 池快照：故障后旧连接已摘除，当前持有一条健康连接
+    st, pool = http("GET", f"{args.api_base}/api/v1/ci/pool")
+    check("H 连接池快照可查且持有 1 条健康连接",
+          st == 200 and len(pool["pool"]) == 1 and pool["pool"][0]["healthy"] is True,
+          json.dumps(pool, ensure_ascii=False))
+
     print("\n" + "=" * 70)
     print(f"自测结果: {PASS} 通过, {FAIL} 失败")
     if FAIL:

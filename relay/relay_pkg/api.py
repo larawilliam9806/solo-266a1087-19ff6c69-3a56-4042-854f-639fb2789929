@@ -10,6 +10,9 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 
 from .admin_client import AdminAPIError, admin_get
+from .ci_models import CIBatchRequest
+from .ci_orchestrator import CIBatchValidationError, run_ci_batch
+from .connection_pool import get_pool
 from .demo import build_demo_request
 from .models import DemoRequest, RelayRequest
 from .orchestrator import (
@@ -66,6 +69,27 @@ def healthz() -> dict:
 def relay_run(req: RelayRequest) -> dict:
     """执行完整的“首连接批量上报 + 断连判定 + 预算补送”流程。"""
     return _run(req)
+
+
+@app.post("/api/v1/ci/batch", tags=["ci-batch"])
+@app.post("/ci/batch", tags=["ci-batch"])
+def ci_batch(req: CIBatchRequest) -> dict:
+    """CI 连续批次上报：复用带有效 PING ACK 的 h2 连接，整批 ≤ 32 KiB。
+
+    - 复用前校验 PING ACK 是否匹配且在有效期内，必要时按配置时限重新探活；
+    - 探活失败自动换连接，连不上则整批标记 not_sent；
+    - 发送开始后断线：保留已到手回执，其余项 pending_verification，本批不重发。
+    """
+    try:
+        return run_ci_batch(req)
+    except CIBatchValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/v1/ci/pool", tags=["ci-batch"])
+def ci_pool_status() -> dict:
+    """查看连接池当前持有的 h2 连接、编号与最近 PING ACK 状态（调试/核对用）。"""
+    return {"ok": True, "pool": get_pool().snapshot()}
 
 
 @app.post("/api/v1/relay/demo", tags=["demo"])

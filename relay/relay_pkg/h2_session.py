@@ -8,6 +8,7 @@ last_stream_id 以及“无 GOAWAY 直接断开”的区分，这些信息在高
 from __future__ import annotations
 
 import logging
+import os
 import socket
 import time
 from dataclasses import dataclass, field
@@ -21,6 +22,16 @@ from h2.connection import H2Connection
 log = logging.getLogger("relay.h2")
 
 REPORT_PATH = "/v1/build-reports"
+
+
+@dataclass
+class PingResult:
+    ok: bool
+    token: bytes
+    acked: bool = False
+    elapsed_seconds: float | None = None
+    failure_reason: str | None = None  # timeout | eof | reset | oserror | protocol | goaway
+    detail: str | None = None
 
 
 @dataclass
@@ -78,6 +89,15 @@ class H2ClientSession:
         self.read_timeout = read_timeout
         self._sock: socket.socket | None = None
         self._conn: H2Connection | None = None
+        # 连接健康状态：收到 GOAWAY/EOF/RST/协议错误后置 False，连接池据此摘除。
+        self.healthy: bool = True
+        self.dead_reason: str | None = None
+        # 最近一次【匹配本端 PING】收到的 ACK 时间与 opaque token。
+        self.last_ping_ack_at: float | None = None
+        self.last_ping_token: bytes | None = None
+        self.last_ping_rtt_seconds: float | None = None
+        # 本连接已分配的最高客户端流号（h2 客户端流号为奇数，从 1 起）。
+        self._next_stream_id: int = 1
 
     # ------------------------------------------------------------------ #
     def connect(self) -> "H2ClientSession":
@@ -93,6 +113,20 @@ class H2ClientSession:
         log.info("h2c connected to %s (%s:%s)", self.url, self.host, self.port)
         return self
 
+    def is_open(self) -> bool:
+        return self.healthy and self._sock is not None and self._conn is not None
+
+    def next_stream_id(self) -> int:
+        """分配本连接上的下一个客户端流号（1, 3, 5, …，连接内单调递增）。"""
+        sid = self._next_stream_id
+        self._next_stream_id += 2
+        return sid
+
+    def mark_unhealthy(self, reason: str) -> None:
+        self.healthy = False
+        if self.dead_reason is None:
+            self.dead_reason = reason
+
     def close(self) -> None:
         if self._sock is not None:
             try:
@@ -107,6 +141,120 @@ class H2ClientSession:
 
     def __exit__(self, *exc: Any) -> None:
         self.close()
+
+    # ------------------------------------------------------------------ #
+    # PING 探活
+    # ------------------------------------------------------------------ #
+    def ping_and_wait(self, timeout_seconds: float) -> PingResult:
+        """发一个 PING 并等待 opaque data 匹配的 PING ACK。
+
+        - 只认可 token 匹配的 ACK（“匹配且仍有效的 PING ACK”）；
+        - 等待时限 ``timeout_seconds`` 内未收到匹配 ACK 即判探活失败；
+        - 期间若收到 GOAWAY/EOF/RST/协议错误，连接标记为不健康并返回失败。
+        """
+        if not self.is_open():
+            return PingResult(
+                ok=False, token=b"", failure_reason="connection_closed",
+                detail="session already closed or unhealthy",
+            )
+        token = os.urandom(8)
+        assert self._conn is not None and self._sock is not None
+        try:
+            self._conn.ping(token)
+            self._flush()
+        except Exception as exc:  # h2 状态机错误（如已关闭连接上发 PING）
+            self.mark_unhealthy("protocol")
+            return PingResult(
+                ok=False, token=token, failure_reason="protocol", detail=repr(exc)
+            )
+
+        started = time.monotonic()
+        deadline = started + timeout_seconds
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self.mark_unhealthy("timeout")
+                return PingResult(
+                    ok=False, token=token, failure_reason="timeout",
+                    detail=f"no matching PING ACK within {timeout_seconds}s",
+                )
+            # socket 超时只用于本次等待，结束后恢复 read_timeout。
+            self._sock.settimeout(min(remaining, self.read_timeout))
+            try:
+                data = self._sock.recv(65535)
+            except socket.timeout:
+                self._sock.settimeout(self.read_timeout)
+                self.mark_unhealthy("timeout")
+                return PingResult(
+                    ok=False, token=token, failure_reason="timeout",
+                    detail=f"no matching PING ACK within {timeout_seconds}s",
+                )
+            except ConnectionResetError as exc:
+                self._sock.settimeout(self.read_timeout)
+                self.mark_unhealthy("reset")
+                return PingResult(
+                    ok=False, token=token, failure_reason="reset", detail=repr(exc)
+                )
+            except OSError as exc:
+                self._sock.settimeout(self.read_timeout)
+                self.mark_unhealthy("oserror")
+                return PingResult(
+                    ok=False, token=token, failure_reason="oserror", detail=repr(exc)
+                )
+
+            if not data:
+                self._sock.settimeout(self.read_timeout)
+                self.mark_unhealthy("eof")
+                return PingResult(
+                    ok=False, token=token, failure_reason="eof",
+                    detail="peer closed connection while waiting for PING ACK",
+                )
+
+            try:
+                events = self._conn.receive_data(data)
+            except Exception as exc:
+                self._sock.settimeout(self.read_timeout)
+                self.mark_unhealthy("protocol")
+                return PingResult(
+                    ok=False, token=token, failure_reason="protocol", detail=repr(exc)
+                )
+
+            matched = False
+            goaway = False
+            for event in events:
+                if isinstance(event, h2_events.PingAckReceived) and event.ping_data == token:
+                    matched = True
+                elif isinstance(event, h2_events.ConnectionTerminated):
+                    goaway = True
+            self._flush()
+
+            if matched:
+                self._sock.settimeout(self.read_timeout)
+                now = time.monotonic()
+                self.last_ping_ack_at = now
+                self.last_ping_token = token
+                self.last_ping_rtt_seconds = now - started
+                return PingResult(
+                    ok=True, token=token, acked=True,
+                    elapsed_seconds=self.last_ping_rtt_seconds,
+                )
+            if goaway:
+                self._sock.settimeout(self.read_timeout)
+                self.mark_unhealthy("goaway")
+                return PingResult(
+                    ok=False, token=token, failure_reason="goaway",
+                    detail="GOAWAY received while waiting for PING ACK",
+                )
+
+    def has_fresh_ping_ack(self, ttl_seconds: float, now: float | None = None) -> bool:
+        """连接上是否存在仍在有效期内的匹配 PING ACK。
+
+        ``ttl_seconds <= 0`` 表示不允许复用旧 ACK，每次都必须重新探活。
+        """
+        if ttl_seconds <= 0 or self.last_ping_ack_at is None:
+            return False
+        current = time.monotonic() if now is None else now
+        return (current - self.last_ping_ack_at) <= ttl_seconds
 
     def _flush(self) -> None:
         assert self._conn is not None and self._sock is not None
@@ -174,18 +322,22 @@ class H2ClientSession:
                 outcome.disconnect_detail = (
                     f"no frame within {self.read_timeout}s (overall {max_seconds}s)"
                 )
+                self.mark_unhealthy("timeout")
                 break
             except ConnectionResetError as exc:
                 outcome.disconnect_reason = "reset"
                 outcome.disconnect_detail = repr(exc)
+                self.mark_unhealthy("reset")
                 break
             except OSError as exc:
                 outcome.disconnect_reason = "oserror"
                 outcome.disconnect_detail = repr(exc)
+                self.mark_unhealthy("oserror")
                 break
 
             if not data:
                 outcome.disconnect_reason = "eof"
+                self.mark_unhealthy("eof")
                 break
 
             try:
@@ -193,6 +345,7 @@ class H2ClientSession:
             except Exception as exc:  # h2 帧/状态错误
                 outcome.disconnect_reason = "protocol"
                 outcome.disconnect_detail = repr(exc)
+                self.mark_unhealthy("protocol")
                 break
 
             stop_after_batch = False
@@ -227,6 +380,14 @@ class H2ClientSession:
                     )
                     receipt.reset_error_code = event.error_code
                     receipt.error = f"STREAM_RESET error_code={event.error_code}"
+                elif isinstance(event, h2_events.PingAckReceived):
+                    # 批次间/批次中到达的 PING ACK：若与本连接最近一次探活 token
+                    # 匹配则刷新 ACK 时间，其余忽略（不影响业务流判定）。
+                    if (
+                        self.last_ping_token is not None
+                        and event.ping_data == self.last_ping_token
+                    ):
+                        self.last_ping_ack_at = time.monotonic()
                 elif isinstance(event, h2_events.ConnectionTerminated):
                     # h2 4.x：对端 GOAWAY 以 ConnectionTerminated 事件送达，
                     # 携带 last_stream_id / error_code / additional_data。
@@ -240,6 +401,7 @@ class H2ClientSession:
                         )
                     # GOAWAY 之后不会再有该连接上的新响应；本批事件已处理完。
                     stop_after_batch = True
+                    self.mark_unhealthy("goaway")
 
             self._flush()
 

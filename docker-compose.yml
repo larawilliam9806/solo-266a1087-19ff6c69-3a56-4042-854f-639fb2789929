@@ -84,6 +84,10 @@ services:
       NEW_H2_URL: http://gateway-new:8443
       OLD_ADMIN_URL: http://gateway-old:8444
       NEW_ADMIN_URL: http://gateway-new:8444
+      # CI 连续批次（/api/v1/ci/batch）连接复用探活参数的进程级默认值；
+      # 仍可在每个请求体里用 probe_timeout_seconds / ping_ack_ttl_seconds 覆盖。
+      CI_PROBE_TIMEOUT_SECONDS: "3.0"
+      CI_PING_ACK_TTL_SECONDS: "30.0"
     ports:
       - "18080:8080"
     depends_on:

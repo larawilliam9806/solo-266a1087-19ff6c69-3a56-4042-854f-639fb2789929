@@ -16,7 +16,9 @@ ENV RELAY_HOST=0.0.0.0 \
     OLD_H2_URL=http://gateway-old:8443 \
     NEW_H2_URL=http://gateway-new:8443 \
     OLD_ADMIN_URL=http://gateway-old:8444 \
-    NEW_ADMIN_URL=http://gateway-new:8444
+    NEW_ADMIN_URL=http://gateway-new:8444 \
+    CI_PROBE_TIMEOUT_SECONDS=3.0 \
+    CI_PING_ACK_TTL_SECONDS=30.0
 
 EXPOSE 8080
 

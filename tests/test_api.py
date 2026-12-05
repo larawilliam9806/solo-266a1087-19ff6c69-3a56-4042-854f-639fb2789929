@@ -5,6 +5,7 @@ from __future__ import annotations
 from fastapi.testclient import TestClient
 
 from relay_pkg.api import app
+from relay_pkg.connection_pool import reset_pool
 
 
 def test_health_and_demo_endpoint(stack, monkeypatch):
@@ -73,3 +74,58 @@ def test_health_and_demo_endpoint(stack, monkeypatch):
         "/api/v1/relay/demo", json={"scenario": "bogus"}
     )
     assert r6.status_code == 422
+
+
+def test_ci_batch_endpoint_reuse_and_pool(stack, monkeypatch):
+    monkeypatch.setenv("OLD_H2_URL", stack["old_h2"])
+    monkeypatch.setenv("NEW_H2_URL", stack["new_h2"])
+    monkeypatch.setenv("OLD_ADMIN_URL", stack["old_admin"])
+    monkeypatch.setenv("NEW_ADMIN_URL", stack["new_admin"])
+    reset_pool()
+    client = TestClient(app)
+
+    payload = {
+        "batch_id": "api-ci-1",
+        "probe_timeout_seconds": 2.0,
+        "ping_ack_ttl_seconds": 30.0,
+        "items": [
+            {"item_id": "x", "body": "X" * 80},
+            {"item_id": "y", "body": "Y" * 80},
+        ],
+    }
+    r1 = client.post("/api/v1/ci/batch", json=payload)
+    assert r1.status_code == 200, r1.text
+    d1 = r1.json()
+    assert d1["batch_status"] == "sent"
+    assert d1["connection"]["connection_no"] == 1
+    assert d1["probe"]["waited_for_probe"] is True
+    assert [i["stream_id"] for i in d1["items"]] == [1, 3]
+    assert all(i["status"] == "sent" and i["receipt_http_status"] == 200
+               for i in d1["items"])
+
+    # 第二批：同连接复用，不等待探活，流号接续
+    payload["batch_id"] = "api-ci-2"
+    payload["items"] = [{"item_id": "z", "body": "Z" * 40}]
+    r2 = client.post("/api/v1/ci/batch", json=payload)
+    assert r2.status_code == 200, r2.text
+    d2 = r2.json()
+    assert d2["connection"]["connection_no"] == 1
+    assert d2["connection"]["reused"] is True
+    assert d2["probe"]["waited_for_probe"] is False
+    assert d2["items"][0]["stream_id"] == 5
+
+    # 池状态接口
+    r3 = client.get("/api/v1/ci/pool")
+    assert r3.status_code == 200
+    pool = r3.json()["pool"]
+    assert len(pool) == 1 and pool[0]["connection_no"] == 1
+    assert pool[0]["healthy"] is True
+
+    # 超 32 KiB -> 400
+    r4 = client.post(
+        "/api/v1/ci/batch",
+        json={"items": [{"item_id": "big", "body": "q" * 32769}]},
+    )
+    assert r4.status_code == 400
+    assert "32 KiB" in r4.json()["detail"]
+    reset_pool()

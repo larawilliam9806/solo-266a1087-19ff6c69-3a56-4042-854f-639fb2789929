@@ -56,7 +56,9 @@ start gateway-new "$ROOT/gateway" gateway_pkg.main
 # 联调 API：18080
 export RELAY_HOST=127.0.0.1 RELAY_PORT=18080 \
   OLD_H2_URL="http://127.0.0.1:18443" NEW_H2_URL="http://127.0.0.1:18446" \
-  OLD_ADMIN_URL="http://127.0.0.1:18444" NEW_ADMIN_URL="http://127.0.0.1:18445"
+  OLD_ADMIN_URL="http://127.0.0.1:18444" NEW_ADMIN_URL="http://127.0.0.1:18445" \
+  CI_PROBE_TIMEOUT_SECONDS="${CI_PROBE_TIMEOUT_SECONDS:-3.0}" \
+  CI_PING_ACK_TTL_SECONDS="${CI_PING_ACK_TTL_SECONDS:-30.0}"
 start relay-api "$ROOT/relay" relay_pkg.main
 
 echo

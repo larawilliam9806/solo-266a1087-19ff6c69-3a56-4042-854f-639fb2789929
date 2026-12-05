@@ -14,12 +14,24 @@ STATUS_RESENT = "resent"                     # 已走新连接补送并收到回
 STATUS_BUDGET_DEFERRED = "budget_deferred"   # 预算装不下，单列供 CI 补交
 STATUS_RESEND_FAILED = "resend_failed"        # 补送已发送但未拿到回执/连接失败
 
+# CI 连续批次（ci_batch）使用的状态码
+STATUS_CI_SENT = "sent"                       # 已发送并拿到 2xx 入账回执
+STATUS_CI_NOT_SENT = "not_sent"               # 探活/连接失败，本项未发送
+STATUS_CI_PENDING = "pending_verification"    # 发送开始后断线，保留回执外的项待核对
+
+# 批次级状态
+BATCH_SENT = "sent"
+BATCH_NOT_SENT = "not_sent"
+BATCH_INTERRUPTED = "interrupted"
+
 STATUS_LABELS_ZH = {
     STATUS_ACKNOWLEDGED: "已收到回执，结果保留",
     STATUS_PENDING: "待核对",
     STATUS_RESENT: "已按预算补送并收到新回执",
     STATUS_BUDGET_DEFERRED: "预算不足，单列供 CI 补交",
     STATUS_RESEND_FAILED: "补送失败，需 CI 重试/核对",
+    STATUS_CI_SENT: "已发送并收到入账回执",
+    STATUS_CI_NOT_SENT: "未发送（探活失败或连不上网关）",
 }
 
 REASON_RECEIPT = "receipt_received"
